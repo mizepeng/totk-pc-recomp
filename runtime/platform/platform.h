@@ -220,6 +220,9 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
 // A write that faulted on a read-only page at addr goes to fn first; fn returns 1 when it made the page writable and
 // the write should run again, 0 to let the fault go on (to the crash handler). One hook per process.
 void plat_mem_fault_hook(int (*fn)(uint64_t addr));
+// Read faults go to the hook too (memory.c heap_fault, TOTK_HEAP_LAZY): Windows only, before the game starts; a no-op
+// on Linux, which commits on first use by itself.
+void plat_mem_fault_reads(int on);
 // Starts this program again with the same arguments and ends this process with the new one's exit code (Windows), or
 // replaces this process with it (Linux). Environment changes made before the call are passed on.
 _Noreturn void plat_reexec(void);
@@ -354,6 +357,10 @@ void plat_fs_sync_dir(const char *path);                  // a directory's entri
 void plat_fs_busy_reason(const char *dir, char *out, size_t cap);
 // cb(name, kind, size, ctx) for each entry of dir but "." and ".."; cb returns 0 to stop. The listing's error.
 int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx);
+// The free bytes this process may use and the total bytes of the volume holding path. 0 on failure.
+int plat_fs_space(const char *path, uint64_t *free_bytes, uint64_t *total_bytes);
+// The last write time of the file or directory at path in seconds since 1970-01-01 UTC. 0 on failure.
+int plat_fs_mtime(const char *path, int64_t *posix_seconds);
 // An existing file for reading and, with write, writing; *err (may be NULL) gets the reason on failure.
 PlatFile *plat_fs_open(const char *path, int write, int *err);
 PlatFile *plat_fs_create(const char *path, int *err);     // a new file for writing; PLAT_FS_EXISTS when there
@@ -379,6 +386,17 @@ static inline char *plat_last_sep(const char *path) {
         if (*p == '/' || *p == '\\') last = (char *)p;
     return last;
 }
+// 1 when path does not depend on the working directory: it starts with a separator (a root or UNC path) or, on
+// Windows, with a drive letter and a separator.
+static inline int plat_path_absolute(const char *path) {
+    if (path[0] == '/' || path[0] == '\\') return 1;
+#ifdef _WIN32
+    char c = path[0];
+    return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+#else
+    return 0;
+#endif
+}
 // Environment variable as UTF-8 into out; its length, or 0 when unset, empty or too long for cap.
 size_t plat_getenv(const char *name, char *out, size_t cap);
 // The user's UI language as a BCP-47 tag ("ru-RU", "en-US"); "" when the system gives none. Valid for the process.
@@ -396,17 +414,6 @@ int plat_os_version(char *out, size_t cap);
 int plat_is_wine(void);                                   // 1 when the Windows build runs under Wine; 0 elsewhere
 // The file the process's stderr (the log) goes to, as a UTF-8 path; 0 when stderr is not a file (a console, a pipe).
 int plat_stderr_path(char *out, size_t cap);
-// 控制台窗口（Windows）。totk.exe 是控制台程序，totk.manifest 的 consoleAllocationPolicy=detached 让 Windows 11 24H2
-// 及以后从资源管理器或快捷方式启动时不分配控制台，从终端启动时照常共用终端的控制台。
-// plat_console_drop_own：旧系统仍会给它新开一个控制台；控制台上只有本进程时（不是从终端启动的）脱离并关掉它。
-// 只调用 Win32，不打开文件、不分配内存，所以能在 mem_init 之前调用，让窗口尽早消失。
-// 返回 1 表示关掉了，0 表示没有要关的，-1 表示 FreeConsole 失败。
-// plat_console_streams：mem_init 之后调用。show（命令行参数 --console）时没有控制台就新开一个，并把原本没有去处的
-// stdout/stderr 接到它上面；plat_console_drop_own 关掉控制台后，原来指向它的 stdout/stderr 改指 NUL，
-// 不再写进已失效的句柄。重定向到文件或管道的 stdout/stderr 不动。
-// 返回 1 表示新开了控制台，0 表示不需要，-1 表示 AllocConsole 或改接失败。Linux 上两者都返回 0。
-int plat_console_drop_own(void);
-int plat_console_streams(int show);
 
 // ---- desktop: the in-game menu's "Copy system info" and "Open log folder"
 int plat_clipboard_set(const char *utf8);                 // replaces the clipboard's text; 1 on success

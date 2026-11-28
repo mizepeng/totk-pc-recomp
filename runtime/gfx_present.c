@@ -22,12 +22,14 @@
 #include "fs.h"
 #include "gfx.h"
 #include "gfx_wsys.h"
+#include "host.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
 #include "ui/menu.h"
 #include "vk.h"
 #include "vk_dlaa.h"
 #include "reflex_frame.h"
+#include "vk_fg.h"
 
 #define FRAMES 4
 #define MAX_IMAGES 16
@@ -83,6 +85,7 @@ void gfx_window_focus_changed(int in) {
 void gfx_window_closed(void) {
     int restart = plat_cas32(&g_restart, 0, 0) != 0;
     rt_log("gfx: window closed; %s", restart ? "restarting" : "exiting");
+    fs_failed_summary();
     fs_save_flush();
     vk_pipeline_save();
     playtime_save();
@@ -144,8 +147,15 @@ static VmaAllocation g_cap_alloc;
 static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
-static int g_flip_on;            // vk_present_blit submitted the blit of swapchain image g_flip_idx; vk_present_flip presents it
-static uint32_t g_flip_idx;
+// vk_present_blit submitted the blits of swapchain images g_flip_idx[0 .. g_flip_n), oldest first; vk_present_flip
+// presents the oldest. Two only with frame generation's pair (vk_present_blit_pair): the generated picture, then the
+// game's frame.
+static int g_flip_n;
+static uint32_t g_flip_idx[2];
+static int g_flip_gen[2];          // that blit shows a generated picture (FSR 3 pair): flip_one marks it as generated
+static volatile int64_t g_shown;   // presents queued since the start (gfx_presents_shown)
+static int g_overlay_on;           // the pair's generated picture laid the menu out: the game's frame draws it again
+static int g_fg_images = -1;       // the swapchain was built with frame generation's extra image (build_swapchain)
 
 // ---- TOTK_FLIGHT thumbnails (flight.c; g_pl): each present also blits the swapchain image down into slot frame % g_th_n
 // of a host-visible ring. A slot's tag names the frame it holds complete; recording a new frame clears the tag first,
@@ -256,6 +266,9 @@ static void window_settings_live(void) {
     static int started;
     static char present[16];   // the effective mode the swapchain was made with
     unsigned v = cfg_version();
+    // Every present: Reflex follows the frame limit, and with fps_limit = display the window measures the monitor's
+    // rate after the swapchain is made, with no settings change to announce it. Unchanged, it returns at once.
+    if (started) reflex_apply_locked();
     if (started && v == seen) return;
     seen = v;
     res_fov_live();
@@ -265,6 +278,8 @@ static void window_settings_live(void) {
         snprintf(present, sizeof present, "%s", e);
         if (started) plat_xchg32(&g_dirty, 1);
     }
+    // frame_gen switched in the menu: the swapchain is built again with its image count
+    if (started && g_fg_images >= 0 && (vk_fg_engine() != VK_FG_OFF) != g_fg_images) plat_xchg32(&g_dirty, 1);
     if (started) gfx_window_apply_settings();
     reflex_apply_locked();
     started = 1;
@@ -281,8 +296,9 @@ static uint64_t g_reflex_val;
 static uint64_t g_reflex_frame_next;            // the last ID handed out
 static uint64_t g_reflex_frame;                 // the frame the game simulates now
 static _Thread_local uint64_t t_reflex_submit;  // the frame whose work this thread submits; 0: g_reflex_frame
-static uint64_t g_blit_pid, g_flip_pid;         // the frame of the blit being made and of the present waiting (g_pl)
-static int g_blit_kind, g_flip_kind;
+static uint64_t g_blit_pid, g_flip_pid[2];      // the frame of the blit being made and of each present waiting (g_pl)
+// 正在录制的 blit 与每个等待呈现的 blit 的呈现类型（REFLEX_PRESENT_*，DLSS 帧生成的生成帧或真实帧）
+static int g_blit_kind, g_flip_kind[2];
 static uint64_t g_last_pid;                     // the last present ID presented (g_pl): present IDs only go up
 static int g_reflex_mode = -1;   // 0=off, 1=on, 2=boost
 static uint32_t g_reflex_min_us = 1;
@@ -314,6 +330,10 @@ static void reflex_apply_locked(void) {
     }
     int mode = reflex_mode_from_cfg();
     uint32_t min_us = 0;
+    // The driver's sleep holds frames to the same rate as the pacer (frame_rate.c frame_step_limit_hz): the setting,
+    // the monitor's rate for fps_limit = display, 60 without the real-time step. cfg_int would read "display" as the
+    // setting's default, 60, and Reflex would hold a 144 Hz monitor to 60 fps.
+    // DLSS 帧生成按目标帧率运行时，以它的真实帧周期为准（framegen_target_period_ns）
     uint64_t period = framegen_target_period_ns();
     if (!period) {
         double hz = frame_step_limit_hz();
@@ -391,8 +411,9 @@ static void latency_note(VkCtx *c, uint64_t pid) {
                      "end %.2f ms", full, gi.timingCount, full ? sum / full / 1000.0 : 0.0);
         }
     }
-    rt_log("reflex: frame start to present %.2f ms over %llu frames (reflex %s)%s", g_lat.n ? g_lat.ns / 1e6 / g_lat.n : 0.0,
-           (unsigned long long)g_lat.n, g_reflex_mode == 2 ? "boost" : g_reflex_mode == 1 ? "on" : "off", drv);
+    rt_log("reflex: frame start to present %.2f ms over %llu frames (reflex %s%s)%s", g_lat.n ? g_lat.ns / 1e6 / g_lat.n : 0.0,
+           (unsigned long long)g_lat.n, g_reflex_mode == 2 ? "boost" : g_reflex_mode == 1 ? "on" : "off",
+           c->has_amd_antilag ? ", anti-lag on" : "", drv);
     g_lat.n = g_lat.ns = 0;
 }
 
@@ -404,8 +425,11 @@ uint64_t vk_reflex_submit_id(void) { return t_reflex_submit ? t_reflex_submit : 
 
 // The present thread, before the blit of frame id: the present of that blit carries id.
 void vk_reflex_present_frame(uint64_t id, int kind) {
-    // 记录这张输出图所属的真实帧及是否为生成帧；交换链编号在 flip_locked 中独立分配。
-    if (!vk_has_reflex() && !(rt_trace & RT_TRACE_PERF)) return;
+    // 记录这张输出图所属的真实帧及是否为生成帧；交换链编号在 flip_one 中独立分配。
+    // g_blit_pid feeds flip_one's Reflex markers, Anti-Lag's present and latency_note (TOTK_TRACE=perf); with none,
+    // the present skips the lock
+    VkCtx *c = vk_ctx();
+    if (!vk_has_reflex() && !(c && c->has_amd_antilag) && !(rt_trace & RT_TRACE_PERF)) return;
     plat_rmutex_lock(&g_pl);
     g_blit_pid = id;
     g_blit_kind = kind;
@@ -463,6 +487,33 @@ void vk_reflex_sleep(void) {
     perf_end(PERF_PACE, pace_started);
 }
 
+// ---- AMD Anti-Lag 2 (VK_AMD_anti_lag)
+static PFN_vkAntiLagUpdateAMD g_antilag_update;
+
+// The INPUT call runs on the game thread (nvnWindowAcquireTexture), the PRESENT call on the present thread (flip_one,
+// g_pl held): both carry the frame's ID, as the spec asks of a frame's two calls. The first call of either thread loads
+// the entry point; the atomics keep that load race-free.
+static void antilag_update(VkAntiLagStageAMD stage, uint64_t frame) {
+    VkCtx *c = vk_ctx();
+    if (!c || !c->has_amd_antilag || !frame) return;
+    PFN_vkAntiLagUpdateAMD fn = __atomic_load_n(&g_antilag_update, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (PFN_vkAntiLagUpdateAMD)vkGetDeviceProcAddr(c->device, "vkAntiLagUpdateAMD");
+        if (!fn) return;
+        __atomic_store_n(&g_antilag_update, fn, __ATOMIC_RELEASE);
+    }
+    // the driver holds frames to the pacer's frame limit, as Reflex's minimum interval does (0: no limit known)
+    double hz = frame_step_limit_hz();
+    VkAntiLagPresentationInfoAMD pi = {
+        .sType = VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD, .stage = stage, .frameIndex = frame};
+    VkAntiLagDataAMD d = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, .mode = VK_ANTI_LAG_MODE_ON_AMD,
+                          .maxFPS = hz > 0 ? (uint32_t)(hz + 0.5) : 0, .pPresentationInfo = &pi};
+    fn(c->device, &d);
+}
+
+void vk_antilag_input(uint64_t frame) { antilag_update(VK_ANTI_LAG_STAGE_INPUT_AMD, frame); }
+void vk_antilag_present(uint64_t frame) { antilag_update(VK_ANTI_LAG_STAGE_PRESENT_AMD, frame); }
+
 // ---- swapchain
 static const char *g_present_got = "";   // the TOTK_VK_PRESENT value of the mode the swapchain got; "" before one
 
@@ -491,21 +542,29 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
-// Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
-// first; the device release drops it.
-static void flip_locked(void) {
-    if (!g_flip_on) return;
-    g_flip_on = 0;
+// Queues the present of the oldest blit vk_present_blit left waiting (g_pl held).
+static void flip_one(void) {
+    if (!g_flip_n) return;
+    uint32_t idx = g_flip_idx[0];
+    uint64_t frame_pid = g_flip_pid[0];
+    int generated = g_flip_gen[0];
+    // FSR 3 帧生成成对呈现的生成图（generated）与 DLSS 帧生成的生成帧都按生成帧标记：用额外呈现标记归属所属真实帧
+    int kind = generated ? REFLEX_PRESENT_GENERATED : g_flip_kind[0];
+    g_flip_idx[0] = g_flip_idx[1], g_flip_pid[0] = g_flip_pid[1], g_flip_gen[0] = g_flip_gen[1];
+    g_flip_kind[0] = g_flip_kind[1];
+    g_flip_n--;
     if (!g_sc) return;
     VkCtx *c = vk_ctx();
-    ReflexPresentTag tag = reflex_present_tag(g_flip_pid, g_flip_kind, &g_last_pid);
+    ReflexPresentTag tag = reflex_present_tag(frame_pid, kind, &g_last_pid);
     VkPresentIdKHR pid_info = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
                               .swapchainCount = 1, .pPresentIds = &tag.present};
+    int with_id = c && c->has_nv_reflex;
+    if (kind != REFLEX_PRESENT_GENERATED) vk_antilag_present(frame_pid);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-                           .pNext = (c && c->has_nv_reflex) ? &pid_info : NULL,
+                           .pNext = with_id ? &pid_info : NULL,
                            .waitSemaphoreCount = 1,
-                           .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1, .pSwapchains = &g_sc,
-                           .pImageIndices = &g_flip_idx};
+                           .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
+                           .pImageIndices = &idx};
     vk_queue_lock();
     // 同一真实帧已有生成图呈现时，真实图也用额外标记明确归属，标准标记仍记录真实呈现时刻。
     if (tag.standard_markers) vk_reflex_marker(VK_LATENCY_MARKER_PRESENT_START_NV, tag.frame);
@@ -514,9 +573,18 @@ static void flip_locked(void) {
     vk_reflex_marker(tag.end, tag.frame);
     if (tag.standard_markers) vk_reflex_marker(VK_LATENCY_MARKER_PRESENT_END_NV, tag.frame);
     vk_queue_unlock();
-    if (c && g_flip_kind != REFLEX_PRESENT_GENERATED) latency_note(c, tag.frame);
+    if (c && kind != REFLEX_PRESENT_GENERATED) latency_note(c, tag.frame);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+    __atomic_add_fetch(&g_shown, 1, __ATOMIC_RELAXED);
+}
+
+uint64_t gfx_presents_shown(void) { return (uint64_t)__atomic_load_n(&g_shown, __ATOMIC_RELAXED); }
+
+// Every blit left waiting goes out, in order (g_pl held): before a swapchain rebuild and before the next blit (but the
+// pair's second); the device release drops them.
+static void flip_locked(void) {
+    while (g_flip_n) flip_one();
 }
 
 static void free_capture(void) {
@@ -551,7 +619,10 @@ static int build_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
-    uint32_t count = caps.minImageCount + 1;
+    // Frame generation's pair holds two images acquired at once (the generated picture's blit waits while the game's
+    // frame is blitted): one image more, while frame_gen names a generator
+    int fg_images = g_fg_images = vk_fg_engine() != VK_FG_OFF;
+    uint32_t count = caps.minImageCount + 1 + (fg_images ? 1u : 0u);
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
 
@@ -602,6 +673,12 @@ static int build_swapchain(void) {
     }
     free_capture();
     vk_queue_unlock();
+    if (fg_images) {
+        static uint32_t said;
+        if (said != g_sc_n)
+            said = g_sc_n, rt_log("gfx: swapchain of %u images (minimum %u; one more for frame generation's pair)", g_sc_n,
+                                  caps.minImageCount);
+    }
     // The Reflex sleep mode belongs to the swapchain: a new one (resize, fullscreen, out of date) starts with low
     // latency off, so the mode is set on it again even though the setting did not change.
     g_reflex_mode = -1;
@@ -813,12 +890,22 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     out[0] = (dw - out[2]) / 2, out[1] = (dh - out[3]) / 2;
 }
 
-static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
-    int general = layout == VK_IMAGE_LAYOUT_GENERAL;
+// Quick load (quicksave.c) holds the window on its last picture while it drives the game's load menu underneath:
+// no new frame is presented until gfx_present_hold(0), as while the window is minimized.
+static volatile int32_t g_hold;
+void gfx_present_hold(int on) { plat_xchg32(&g_hold, on != 0); }
+
+// pair: 0 a present of its own; 1 frame generation's generated picture, the first of a pair; 2 the game's frame after
+// it, which leaves the first blit's present waiting in front of its own and draws the menu as that blit laid it out.
+// Returns 1 when the blit was submitted.
+static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer,
+                         int pair) {
+    int general = layout == VK_IMAGE_LAYOUT_GENERAL, done = 0;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
-    flip_locked();
+    if (pair != 2) flip_locked();
+    if (plat_cas32(&g_hold, 0, 0)) goto out;
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
@@ -858,10 +945,16 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     MenuTarget mt = {c->instance, c->phys, c->device, c->gfx_family, c->gfx_queue,
                      g_sc_hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt, g_sc_ext.width,
                      g_sc_ext.height, cw, ch, g_scaler};
-    int overlay = g_sc_view[idx] &&
+    int overlay;
+    if (pair == 2) {
+        overlay = g_sc_view[idx] && g_overlay_on;
+    } else {
+        overlay = g_sc_view[idx] &&
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
+        g_overlay_on = overlay;
+    }
     int cap = (g_capture || menu_shot) && ensure_capture_buffer();
-    int thumb = g_th_n && ensure_thumbs();
+    int thumb = pair != 1 && g_th_n && ensure_thumbs();   // the flight recorder keeps the game's frames
 
     VkCommandBuffer cb = g_cb[slot];
     vkResetCommandBuffer(cb, 0);
@@ -977,10 +1070,12 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
-        g_flip_on = 1;
-        g_flip_idx = idx;
-        g_flip_kind = g_blit_kind;
-        g_flip_pid = g_blit_pid;   // the frame this blit shows (vk_reflex_present_frame)
+        if (g_flip_n == 2) flip_one();   // (not reached: every blit but a pair's second flushes the waiting ones)
+        g_flip_pid[g_flip_n] = g_blit_pid;   // the frame this blit shows (vk_reflex_present_frame)
+        g_flip_kind[g_flip_n] = g_blit_kind;
+        g_flip_gen[g_flip_n] = pair == 1;
+        g_flip_idx[g_flip_n++] = idx;
+        done = 1;
         if (!defer) flip_locked();
     } else {
         vk_device_fault_report(r);
@@ -997,19 +1092,30 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
 out:
     plat_rmutex_unlock(&g_pl);
+    return done;
 }
 
 void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 0);
+    present_image(src, layout, fmt, w, h, crop, 0, 0);
 }
 
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 1);
+    present_image(src, layout, fmt, w, h, crop, 1, 0);
+}
+
+int vk_present_blit_pair(VkImage gen, VkImage src, VkFormat fmt, int w, int h, const int crop[4]) {
+    // without the first blit (no swapchain, minimised, held) the game's frame goes alone, as any present
+    if (!present_image(gen, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM, w, h, crop, 1, 1)) {
+        present_image(src, VK_IMAGE_LAYOUT_GENERAL, fmt, w, h, crop, 1, 0);
+        return 0;
+    }
+    present_image(src, VK_IMAGE_LAYOUT_GENERAL, fmt, w, h, crop, 1, 2);
+    return 1;
 }
 
 void vk_present_flip(void) {
     plat_rmutex_lock(&g_pl);
-    flip_locked();
+    flip_one();
     plat_rmutex_unlock(&g_pl);
 }
 
@@ -1029,7 +1135,7 @@ void gfx_window_release_vk(void) {
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
-        g_flip_on = 0;   // its blit is done (device idle); the swapchain goes away unpresented
+        g_flip_n = 0;   // their blits are done (device idle); the swapchain goes away unpresented
         menu_vk_release();
         vk_dlssg_release();
         vk_fsr_release();

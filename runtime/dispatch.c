@@ -12,6 +12,7 @@
 // is also fixed at init; they are looked up only after the flat table misses.
 #include "dispatch.h"
 #include "host.h"
+#include "loadwin.h"
 #include "platform/platform.h"
 
 #include <stdarg.h>
@@ -43,6 +44,11 @@ static uint64_t g_nhost;
 void rt_fatal(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    char why[512];   // the message for the loading window (loadwin.h lw_fatal)
+    va_list aq;
+    va_copy(aq, ap);
+    vsnprintf(why, sizeof why, fmt, aq);
+    va_end(aq);
     rt_log_raw("FATAL: ", 7);
     rt_vlogf(fmt, ap);
     rt_log_raw("\n", 1);
@@ -55,6 +61,7 @@ void rt_fatal(const char *fmt, ...) {
     kern_free_cores_note();
     fflush(stdout);
     fflush(stderr);
+    lw_fatal(why);   // before the game window: the loading window shows the report until the player closes it
     _Exit(70);
 }
 
@@ -212,6 +219,21 @@ void rt_dispatch(Cpu *c) {
     if (__builtin_expect(!off, 0)) __attribute__((musttail)) return dispatch_slow(c);
     GuestFn f = (GuestFn)(D.anchor + off);
     __attribute__((musttail)) return f(c);
+}
+
+// The plugin trace (plugin_init.c, TOTK_PLUGIN_TRACE): the slot of the function start a runs fn from now on. Once per
+// traced function, before the game's code runs; the hot path stays as it is. 0 when a is no function start of the
+// table or fn lies out of the reach of a slot's 32-bit offset.
+int rt_dispatch_reroute(uint64_t a, GuestFn fn) {
+    uint64_t i = (a - D.lo) >> 2;
+    if (!g_ready || (a & 3) || a < D.lo || i >= D.slots || !D.slot[i]) return 0;
+    uintptr_t f = (uintptr_t)fn;
+    if (f <= D.anchor || f - D.anchor > UINT32_MAX) return 0;
+    uint64_t page = (uint64_t)(uintptr_t)&D.slot[i] & ~0xFFFull;
+    if (!plat_mem_protect(page, 0x1000, PLAT_PROT_RW)) return 0;
+    ((uint32_t *)D.slot)[i] = (uint32_t)(f - D.anchor);   // the table is sealed read-only, unsealed above
+    plat_mem_protect(page, 0x1000, PLAT_PROT_READ);
+    return 1;
 }
 
 RtDispatchStats rt_dispatch_stats(void) {

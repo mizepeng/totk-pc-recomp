@@ -29,8 +29,10 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "fs.h"
 #include "host.h"
 #include "layout.h"
+#include "loadwin.h"
 #include "platform/platform.h"
 #include "sha256.h"
 
@@ -56,6 +58,7 @@ static uint64_t g_log_bytes;
 
 void rt_log_raw(const char *p, size_t n) {
     fwrite(p, 1, n, stderr);
+    if (lw_taking_log) lw_log(p, n);   // the loading window's Details view (loadwin.c)
     int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
     if (state == LOG_EARLY) {
         size_t at = __atomic_fetch_add(&g_log_early_n, n, __ATOMIC_RELAXED);
@@ -160,6 +163,16 @@ const RtConfig *rt_config(void) { return &cfg; }
 // ---- runtime services the generated code calls (cpu.h)
 volatile int g_fnprof = 0;   // resolution.c switches it on until the game sets its render size (res_fn_hit)
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)lr, res_fn_hit(addr, x0); }
+
+// cpu.h RT_FPCR_NOTE: diagnostic only, the write itself takes effect as before (runtime/simd.h slow paths).
+void rt_fpcr_rmode(uint64_t fpcr, uint64_t lr) {
+    static int seen;
+    if (__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) return;
+    static const char *const mode[] = {"nearest", "+inf", "-inf", "zero"};
+    char at[128];
+    rt_log("fpcr: guest code set rounding mode %s (FPCR %#llx), in a function called from %s", mode[(fpcr >> 22) & 3],
+           (unsigned long long)fpcr, ldr_describe(lr, at, sizeof at));
+}
 
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
     char at[128], lr[128];
@@ -386,8 +399,10 @@ static void crash_handler(const PlatCrash *x) {
     }
     crash_memory(x, c);
     crash_compound_shape(c);
+    fs_crash_report();   // a mod's file that did not open or load often comes before the crash it causes
     kern_free_cores_note();
     fflush(stderr);
+    lw_fatal(NULL);   // a crash before the game window: the loading window shows it until the player closes it
     plat_exit(71);
 }
 
@@ -558,6 +573,7 @@ static int selftest(void) {
     CHECK(s.functions > 0, "no functions linked");
     Cpu *c = plat_aligned_alloc(sizeof(Cpu), 64);
     memset(c, 0, sizeof *c);
+    rt_fpcr_threshold(c);
     uint64_t r = rt_call(c, probe, 1, (uint64_t)7);
     CHECK(rt_dispatch_lookup(probe) && r == 42 && host_probe_hits == 1 && c->x[30] == 0,
           "a registered host function does not dispatch through rt_call");
@@ -600,7 +616,7 @@ static int usage(const char *argv0) {
                     "--probe-cfg | --probe-dpi | --probe-mods | --probe-playtime | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
                     "--probe-vkexec | --probe-astc | --probe-movie | --probe-crash-call | --probe-crash-null | --probe-discord | "
-                    "--prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
+                    "--prepare-shaders | --warm-shaders | --boot | --plugin-init DIR | --seconds S [--shot PNG]]\n", argv0);
     return 2;
 }
 
@@ -637,22 +653,23 @@ static void portable_paths(RtConfig *c) {
 }
 
 int main(int argc, char **argv) {
-    // --console：显示控制台并实时输出日志。不带它时，旧系统为本进程新开的控制台在 mem_init 之前就关掉，窗口只闪一下；
-    // Windows 11 24H2 及以后 totk.manifest 让系统根本不开。从终端启动时共用终端的控制台，不受影响。
     int console = 0;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--console")) console = 1;
-    int dropped = console ? 0 : plat_console_drop_own();
     mem_init();   // first: claim the guest address space before anything else can land there; reads totk.ini
-    int shown = plat_console_streams(console);
+    // --console：显示控制台并实时输出日志，等同 console = 1（游戏运行时不开加载窗口，loadwin.c lw_start）。
+    // 不带它时控制台由 totk.manifest 和加载窗口处理（lw_wsys_detach_console）。这里在第一行日志之前就开好控制台，
+    // probe 等运行模式不经过 lw_start，也能看到日志；从终端启动或 stderr 已有去处时 lw_wsys_want_console 什么也不做。
+    if (console) {
+        plat_setenv("TOTK_CONSOLE", "1");
+        lw_wsys_want_console();
+    }
     // The build that wrote the log, at its top: an attached log from another install or version shows at a glance.
     rt_log("version: TotK Recomp %s, game %d.%d.%d", rt_port_version, rt_game_version / 100, rt_game_version / 10 % 10,
            rt_game_version % 10);
     // A restart from the settings menu (gfx_present.c gfx_window_closed) starts this process while the one it replaces
     // is still exiting: its log, RomFS and saves are free once it is gone.
     if (plat_restart_wait(30000) < 0) rt_log("restart: the previous process still runs after 30 s; starting anyway");
-    if (dropped < 0) rt_log("console: FreeConsole failed, the console window opened for this process stays");
-    if (shown < 0) rt_log("console: --console could not open a console or connect stdout and stderr to it");
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     plat_crash_hook(crash_handler);
@@ -701,6 +718,10 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--console")) {
             // 已在 main 开头处理，不算运行模式
             continue;
+        } else if (!mode && !strcmp(argv[i], "--plugin-init")) {   // the plugin service run (plugin_init.c)
+            if (++i == argc) return usage(argv[0]);
+            mode = argv[i - 1];
+            cfg.plugin_init = argv[i];
         } else if (!mode && !strncmp(argv[i], "--", 2)) {
             mode = argv[i];
         } else {
@@ -709,6 +730,10 @@ int main(int argc, char **argv) {
     }
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
+    if (!mode) {   // the loading window (loadwin.c), with the lines logged so far
+        size_t early_n = g_log_early_n < sizeof g_log_early ? g_log_early_n : sizeof g_log_early;
+        lw_start(g_log_early, early_n);
+    }
     log_open(!mode);
     if (!mode) {
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
@@ -745,5 +770,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--prepare-shaders")) return vk_pipeline_prepare_shaders();
     if (!strcmp(mode, "--warm-shaders")) return vk_pipeline_warm_shaders();
     if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
+    if (!strcmp(mode, "--plugin-init")) { rt_boot_plugin_init(); return 0; }
     return usage(argv[0]);
 }
