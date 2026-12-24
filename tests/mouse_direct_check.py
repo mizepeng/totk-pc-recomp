@@ -825,7 +825,16 @@ int quicksave_poll(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *
 int quicksave_busy(void) { return 0; }
 int input_menu_gate(int *h,int open,uint64_t *b,int32_t s[4]) { (void)h;(void)open;(void)b;(void)s;return 0; }
 int input_overlay_gate(int *h,uint64_t *b) { (void)h;(void)b;return 0; }
-int menu_is_open(void) { return 0; }
+int input_overlay_pad_gate(int on,int *h,uint64_t *b) { (void)on;(void)h;(void)b;return 0; }
+int cfg_perf_overlay_pad_enabled(void) { return 0; }
+int prompts_live_active(void) { return 0; }
+void prompts_live_poll(void) { abort(); }
+bool sdl_init_subsystem(SDL_InitFlags flags) { (void)flags;abort(); }
+uint64_t input_toggle_zl(InputZlToggle *t,uint64_t keys,int active,unsigned capture) {
+    (void)t;(void)active;(void)capture; return keys;
+}
+static int menu_open, wheel_turn, list_open, list_notches, map_open;
+int menu_is_open(void) { return menu_open; }
 void menu_toggle(void) { abort(); }
 void menu_perf_cycle(void) { abort(); }
 const char *input_action_name(int action) { (void)action;abort(); }
@@ -911,6 +920,8 @@ void plat_thread_priority(int priority) { (void)priority;abort(); }
 void menu_cursor_poll(uint64_t *b) { (void)b;abort(); }
 int ikb_escape(void) { abort(); }
 int menu_cursor_strip(void) { return 0; }
+int menu_cursor_list(void) { return list_open; }
+void menu_cursor_scroll(int32_t notches) { list_notches += notches; }
 int menu_cursor_camera(void) { return 0; }
 int menu_cursor_menu(void) { return 0; }
 int menu_cursor_scope(void) { return 0; }
@@ -948,9 +959,9 @@ int ikb_down(int key) {
 int ikb_sample(int key, int taps) { (void)taps; return ikb_down(key); }
 int ikb_pointer(float *x,float *y) { (void)x;(void)y;return 0; }
 uint32_t ikb_mouse_travel(void) { return 0; }
-int32_t ikb_wheel_take(void) { return 0; }
+int32_t ikb_wheel_take(void) { int32_t n = wheel_turn; wheel_turn = 0; return n; }
 int menu_cursor_pointer(void) { return 0; }
-int menu_cursor_map(void) { return 0; }
+int menu_cursor_map(void) { return map_open; }
 int menu_cursor_dialogue(void) { return 0; }
 int menu_cursor_shortcut(void) { return 0; }
 int input_direct_mouse_shake(void) { return 0; }
@@ -1047,6 +1058,17 @@ int main(int argc,char **argv) {
     poll_merged(&merged,&axes[0],&axes[1],&axes[2],&axes[3]); assert(!merged);
     live_click=0; poll_merged(&merged,&axes[0],&axes[1],&axes[2],&axes[3]);
     live_click=1; poll_merged(&merged,&axes[0],&axes[1],&axes[2],&axes[3]); assert(merged==(1ull<<B_Y));
+    // 背包列表：格数原样交给 menu_cursor_scroll，不动摇杆和按键；设置菜单打开时丢弃；别的菜单没有反应；地图仍是右摇杆
+    int32_t wheel_axes[2]={0}; uint64_t wheel_buttons=0;
+    list_open=1; wheel_turn=-3; wheel_route(&wheel_buttons,wheel_axes);
+    assert(list_notches==-3 && !wheel_buttons && !wheel_axes[0] && !wheel_axes[1]);
+    menu_open=1; wheel_turn=2; wheel_route(&wheel_buttons,wheel_axes); assert(list_notches==-3);
+    menu_open=list_open=0; wheel_turn=2; wheel_route(&wheel_buttons,wheel_axes);
+    assert(list_notches==-3 && !wheel_buttons && !wheel_axes[0] && !wheel_axes[1]);
+    map_open=1; wheel_turn=1; wheel_route(&wheel_buttons,wheel_axes);
+    assert(list_notches==-3 && !wheel_buttons && !wheel_axes[0] && wheel_axes[1]==STICK_MAX);
+    map_open=0; wheel_route(&wheel_buttons,wheel_axes);
+    puts("input: the inventory list takes whole wheel notches, other menus none, the map its stick");
     puts("input: recapture during button sampling is deferred until a stable poll");
     puts("input: activation clicks suppressed through background polls and focus changes between polls");
     puts("direct mouse: one-shot script replay, host-menu blocking and raw-count recording passed");
@@ -1103,7 +1125,7 @@ def main():
             subprocess.run([str(exe)], check=True)
         check_tables()
         if args.deps:
-            source.write_text(INPUT_HARNESS)
+            source.write_text(INPUT_HARNESS, encoding='utf-8')
             script = folder / 'input.txt'
             script.write_text('10 MOUSE 123 -45\n20 MOUSE 1000 0\n@100 MOUSE -100 50\n')
             subprocess.run([args.cc, '-O2', '-flto', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', *(['-fuse-ld=lld', '-Wl,--exclude-all-symbols'] if os.name == 'nt' else []),

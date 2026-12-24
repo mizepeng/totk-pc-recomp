@@ -1083,7 +1083,8 @@ static int32_t shake_stick(int held) {
 // Each notch is a full-tilt pulse with neutral after it (wheel_timing), so the game sees one notch as one step, and a
 // fast scroll's notches wait their turn (at most WHEEL_QUEUE); a turn the other way drops them. A strip's pulse is the
 // mouse's (input_direct_mouse_row: 32 ms each way). Elsewhere, and while the settings menu is open, the notches are dropped.
-enum { WHEEL_NONE, WHEEL_MAP, WHEEL_STRIP, WHEEL_CAMERA };
+// 背包的物品列表（menu_cursor_list）不经过摇杆：格数交给 menu_cursor_scroll，由它滚动画面。
+enum { WHEEL_NONE, WHEEL_MAP, WHEEL_STRIP, WHEEL_CAMERA, WHEEL_LIST };
 static const struct { uint64_t pulse_ns, gap_ns; } wheel_timing[] = {
     [WHEEL_MAP] = {100000000ull, 50000000ull}, [WHEEL_STRIP] = {32000000ull, 32000000ull},
     [WHEEL_CAMERA] = {100000000ull, 50000000ull}};
@@ -1144,9 +1145,11 @@ static void wheel_route(uint64_t *bp, int32_t sr[2]) {
     int where = menu_cursor_map()      ? WHEEL_MAP
                 : strip                ? WHEEL_STRIP
                 : menu_cursor_camera() ? WHEEL_CAMERA
+                : menu_cursor_list()   ? WHEEL_LIST
                                        : WHEEL_NONE;
     if (menu_is_open()) where = WHEEL_NONE;
     else if (where == WHEEL_STRIP && gameplay_tweaks_strip_wheel(b)) where = WHEEL_NONE;
+    if (where == WHEEL_LIST) menu_cursor_scroll(notches), where = WHEEL_NONE;
     int32_t v = wheel_stick(notches, where);
     if (!v) return;
     if (where == WHEEL_CAMERA) *bp |= 1ull << (v > 0 ? B_UP : B_DOWN);

@@ -53,8 +53,11 @@ int menu_cursor_pointer(void);
 int menu_cursor_map(void);   // the Purah Pad's map is open: the mouse's stick is the left one (its cursor)
 // a dialogue box is on screen and TOTK_DIALOGUE_CLICK is on: left click is B, right click A (input.c poll_merged)
 int menu_cursor_dialogue(void);
-// 游戏菜单有焦点框（任一设备）时为 1，菜单光标关闭时为 0；仅用于判断菜单是否打开，普通菜单不接收滚轮。
+// 游戏菜单有焦点框（任一设备）时为 1，菜单光标关闭时为 0；仅用于判断菜单是否打开。
 int menu_cursor_menu(void);
+// 背包的物品列表可以用滚轮滚动时 list 为 1；scroll 交给它滚轮格数（向上为正），由下一次 menu_cursor_poll 处理。
+int menu_cursor_list(void);
+void menu_cursor_scroll(int32_t notches);
 // A D-pad strip's screen (ShortCut_00) is open; it has no focus box while held. 0 with the menu cursor off.
 int menu_cursor_strip(void);
 // The Purah Pad's camera is open: its frame and pointer without the map the Scope has. 0 with the menu cursor off.

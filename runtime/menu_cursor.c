@@ -339,6 +339,17 @@ static int stale_hit_panes(int n, const uint64_t *btn, float lw, float lh, const
     }
     return seen > 0;
 }
+// 指针在屏幕 scr 上的位置；px, py 是画面上的比例坐标（picture_pos），xf 由调用者持有。
+// 游戏画图标这类小图时把屏幕的投影临时换成小图的（实测每次不到 3 微秒），这时读到的会认错物品；
+// 所以读到的变换不是原样时在 20 微秒内重读，一直不是原样才算屏幕自己的变换
+static Pt point_on(uint64_t scr, float px, float py, float lw, float lh, Xf *xf) {
+    *xf = screen_xf(scr);
+    for (uint64_t end = plat_now_ns() + 20000; xf->ok && !xf_plain(xf, lw, lh) && plat_now_ns() < end;)
+        *xf = screen_xf(scr);
+    Pt p = {(px - 0.5f) * lw, (0.5f - py) * lh, px * 2 - 1, 1 - py * 2, NULL};
+    if (xf->ok && !xf_plain(xf, lw, lh)) p.t = xf;
+    return p;
+}
 // The usable node under the pointer, 0: none
 static uint64_t node_at(int n, const uint64_t *node, const uint64_t *btn, const Pt *p, float lw, float lh) {
     if (!stale_hit_panes(n, btn, lw, lh, p->t)) {
@@ -379,7 +390,7 @@ static int gameplay_screen(const char *nm) {
 static volatile int32_t g_pointer;   // a menu has the pointer: input_cursor_allowed releases the capture
 static volatile int32_t g_map;       // the Purah Pad's map is open (not the Scope): the mouse moves its cursor
 static volatile int32_t g_dialogue;  // a dialogue box is on screen and TOTK_DIALOGUE_CLICK is on: left B, right A
-// 菜单焦点框存在（任一设备）；gameplay_tweaks 的武器滚轮用它避开菜单，普通菜单本身不接收滚轮。
+// 菜单焦点框存在（任一设备）；gameplay_tweaks 的武器滚轮用它避开菜单。菜单里只有背包列表接收滚轮（list_scroll）。
 static volatile int32_t g_menu;
 static volatile int32_t g_strip;     // a D-pad strip's screen is open (the scroll wheel's steps along it)
 static volatile int32_t g_scope;
@@ -416,6 +427,204 @@ static int picture_pos(float *px, float *py) {
     return *px >= 0 && *px <= 1 && *py >= 0 && *py <= 1;
 }
 
+// ---- 背包列表的滚轮滚动
+// 背包（POUCH_SCREEN）的物品由 eui::SlideListControl 显示：屏幕 -> 包装对象 -> 列表组 -> 列表。列表每帧把当前位置（LST_POS）
+// 缓动到目标行（LST_ROW）的位置，所以只改目标行，画面就会平滑滚动并停在整行。写入与游戏自己的整页滚动（1.4.3 main+0x2117ff4）
+// 相同：目标行限制在首末行之间。滚动期间焦点跟着指针：每次读手柄都把焦点放到指针下的物品上。焦点落到半露的行时列表会自己再滚
+// 一行，所以只选完整显示的行，并先把这一行记为列表上次处理过的焦点行（LST_FOCUS_PAGE），列表对同一行不再滚动。指针没有指着
+// 物品时置 LST_DETACH，列表让焦点框脱离当前物品，不会把画面拉回原选中项；停下后游戏选中离焦点框原位置最近的物品。脱离后焦点
+// 管理器等这个屏幕停下（BM_WAIT），途中要重新放焦点就先取消等待。
+// 不能停在两行之间：背包把"当前位置不等于目标行的位置"当作正在滚动，期间不接受 A 等操作（main+0x2177f18、+0x2179edc）。
+// 以下偏移读自 1.4.3 的 main；每一级对象都核对虚表，对不上就不写入（pouch_list）。
+#define POUCH_SCREEN "Pouch_00"
+#define POUCH_MGR_V143 0x3a81678ull
+#define VT_POUCH_SCREEN 0x372f150ull
+#define VT_POUCH_WRAP 0x3720ac8ull
+#define VT_POUCH_GROUP 0x37209e0ull
+#define VT_SLIDE_LIST 0x391a738ull
+// 屏幕、包装对象和列表组里通向列表的指针；屏幕的 SCR_CTRL 指向的对象在 +0x40 bit1 记录屏幕是否接受操作
+enum { SCR_CTRL = 0x30, SCR_POUCH_WRAP = 0x1e0, WRAP_GROUP = 0xa8, GROUP_SCREEN = 0x18, GROUP_LIST = 0x38 };
+// eui::SlideListControl：显示区高度、行高、最后一行、可见行数、首行、行对象、目标行、当前位置、立即跳转的行（-1 无）、标志、状态、启用、
+// 上次处理过的焦点行、行间附加间距（没有时为 0）
+enum { LST_VIEW_H = 0x38, LST_ROW_H = 0x3c, LST_LAST = 0x40, LST_VISIBLE = 0x44, LST_FIRST = 0x50, LST_PAGES = 0x58, LST_ROW = 0x8c,
+       LST_POS = 0x90, LST_JUMP = 0x98, LST_FLAGS = 0xbc, LST_STATE = 0xbe, LST_ENABLED = 0xc1, LST_FOCUS_PAGE = 0xd8,
+       LST_SPACES = 0xe0 };
+// LST_FLAGS：有效且竖向；LST_STATE：开始滚动时让焦点框脱离（游戏的整页滚动置的三位）
+enum { LST_VERTICAL = 3, LST_DETACH = 0x62 };
+// 列表的行对象：按钮、窗格、可见状态（0 完整显示，1 在上方，2 在下方）；窗格在列表里的纵坐标（中央为 0，向上为正）
+enum { PAGE_BUTTONS = 0x20, PAGE_PANE = 0x30, PAGE_SHOWN = 0x3c, PANE_Y = 0x34 };
+// 焦点管理器正在等哪个屏幕停止滚动（-1 无），和屏幕自己的序号
+enum { BM_WAIT = 0x14, SCR_INDEX = 0x138 };
+
+typedef struct { uint64_t at; int32_t row, first, last; float pos, goal; } PouchList;
+static volatile uint64_t pouch_scr;
+// g_list：背包列表可以滚动，wheel_route 把滚轮交给 menu_cursor_scroll；g_scroll：还没处理的滚轮格数，向上为正
+static volatile int32_t g_list, g_scroll;
+
+int menu_cursor_list(void) { return __atomic_load_n(&g_list, __ATOMIC_RELAXED); }
+void menu_cursor_scroll(int32_t notches) {
+    if (notches) __atomic_fetch_add(&g_scroll, notches, __ATOMIC_RELAXED);
+}
+static void list_off(void) {
+    __atomic_store_n(&g_list, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_scroll, 0, __ATOMIC_RELAXED);
+}
+
+static int object_of(uint64_t p, uint64_t n, uint64_t vt) {
+    return game_object(p, n) && rd64(p) == MOD_MAIN_BASE + vt;
+}
+// 第 row 行的位置：行高乘行数，再加前 row 个附加间距。列表自己的算法（main+0x97acc8）；0：间距表不可读
+static int row_pos(uint64_t list, int32_t row, float *pos) {
+    *pos = rdf(list + LST_ROW_H) * (float)row;
+    uint64_t sp = rd64(list + LST_SPACES);
+    if (!sp) return 1;
+    if (sp < 0x10000 || sp >= (1ull << 47) || !mem_guest_readable(sp, 12)) return 0;
+    int32_t n = rd8(sp + 8) | rd8(sp + 9) << 8;
+    if (n > row) n = row;
+    if (n <= 0) return 1;
+    sp += rd32(sp + 4);
+    if (!mem_guest_readable(sp, 4ull * (uint64_t)n)) return 0;
+    for (int32_t i = 0; i < n; i++) *pos += rdf(sp + 4ull * (uint64_t)i);
+    return 1;
+}
+// 背包屏幕 scr 的列表，1：现在可以滚动。结构与 1.4.3 不符时记一条日志并返回 0
+static int pouch_list(uint64_t scr, PouchList *l) {
+    static int logged;
+    const char *bad = NULL;
+    uint64_t wrap = object_of(scr, SCR_POUCH_WRAP + 8, VT_POUCH_SCREEN) ? rd64(scr + SCR_POUCH_WRAP) : 0;
+    uint64_t group = object_of(wrap, WRAP_GROUP + 8, VT_POUCH_WRAP) ? rd64(wrap + WRAP_GROUP) : 0;
+    uint64_t list = object_of(group, GROUP_LIST + 8, VT_POUCH_GROUP) ? rd64(group + GROUP_LIST) : 0;
+    uint64_t mgr = rd64(MOD_MAIN_BASE + POUCH_MGR_V143), ctrl = rd64(scr + SCR_CTRL);
+    l->at = list;
+    if (!wrap) bad = "screen";
+    else if (!group) bad = "wrapper";
+    else if (!list || rd64(group + GROUP_SCREEN) != scr) bad = "group";
+    else if (!object_of(list, LST_SPACES + 8, VT_SLIDE_LIST)) bad = "list";
+    else if (!ok_at(mgr, 0x1fcc0) || !ok_at(ctrl, 0x48)) bad = "state";
+    else {
+        int32_t last = (int32_t)rd32(list + LST_LAST), visible = (int32_t)rd32(list + LST_VISIBLE);
+        float h = rdf(list + LST_ROW_H);
+        l->row = (int32_t)rd32(list + LST_ROW), l->first = (int32_t)rd32(list + LST_FIRST);
+        l->pos = rdf(list + LST_POS);
+        if (last < -1 || last > 4096 || visible < 0 || visible > 64 || l->first < 0 || l->first > 64 || l->row < 0 ||
+            l->row > 4096 || !(h > 0 && h < 4096) || !isfinite(l->pos) || !row_pos(list, l->row, &l->goal))
+            bad = "fields";
+        l->last = l->first - visible + last + 1;
+        if (l->last < l->first) l->last = l->first;
+    }
+    if (bad) {
+        if (!logged) logged = 1, rt_log("menu_cursor: the inventory's list is not 1.4.3's (%s): the wheel leaves it", bad);
+        return 0;
+    }
+    // 游戏自己的整页滚动的条件（main+0x2117fa8），以及列表已启用、竖向、没有等待中的跳转
+    if (rd8(mgr + 0x1fcbd) || rd8(mgr + 0x1fcbe) || rd8(mgr + 0x1dba0) || !(rd8(ctrl + 0x40) & 2)) return 0;
+    return rd8(list + LST_ENABLED) && (rd8(list + LST_FLAGS) & LST_VERTICAL) == LST_VERTICAL &&
+           rd32(list + LST_JUMP) == 0xffffffffu;
+}
+// 节点 node 所在的行对象，0：不是列表里的物品
+static uint64_t page_of(uint64_t list, uint64_t node) {
+    uint64_t btn = ok_at(node, NODE_SCREEN + 8) ? rd64(node + NODE_BUTTON) : 0, page = rd64(list + LST_PAGES + 8);
+    uint32_t pages = rd32(list + LST_PAGES);
+    if (!btn || pages > 64 || !ok_at(page, 8ull * pages)) return 0;
+    for (uint32_t p = 0; p < pages; p++) {
+        uint64_t pg = rd64(page + 8ull * p);
+        if (!game_object(pg, PAGE_SHOWN + 4)) continue;
+        uint32_t buttons = rd32(pg + PAGE_BUTTONS);
+        uint64_t arr = rd64(pg + PAGE_BUTTONS + 8);
+        if (buttons > 64 || !ok_at(arr, 8ull * buttons)) continue;
+        for (uint32_t b = 0; b < buttons; b++) if (rd64(arr + 8ull * b) == btn) return pg;
+    }
+    return 0;
+}
+// 列表一帧走剩余距离的多少，由 list_scroll 按实际移动量更新；开始时按 30 帧算（两成）
+static float list_pace = 0.2f;
+// 下一帧（留五成余量）行对象 page 还露在列表里：完全滚出去的行对象会换成另一端的行，焦点留在上面就会跟着跳过去
+static int page_stays(const PouchList *l, uint64_t page) {
+    uint64_t pane = rd64(page + PAGE_PANE);
+    if (!ok_at(pane, PANE_MTX)) return 0;
+    float y = rdf(pane + PANE_Y) + (l->goal - l->pos) * list_pace * 1.5f;
+    return fabsf(y) < (rdf(l->at + LST_VIEW_H) + rdf(l->at + LST_ROW_H)) * 0.5f;
+}
+// 屏幕 scr 上指针下的节点，0 没有
+static uint64_t pointer_node(uint64_t scr) {
+    float px, py, lw, lh;
+    if (!picture_pos(&px, &py)) return 0;
+    static uint64_t node[MAX_NODES], btn[MAX_NODES];
+    int n = nodes_of(scr, node, btn);
+    layout_size(scr, &lw, &lh);
+    Xf xf;
+    Pt p = point_on(scr, px, py, lw, lh, &xf);
+    return node_at(n, node, btn, &p, lw, lh);
+}
+// 把焦点放到 page 行的物品 node 上，不让列表因此滚动
+static void list_focus(uint64_t control, uint64_t scr, uint64_t list, uint64_t page, uint64_t node) {
+    uint64_t wait = rd64(screen_mgr() + SM_BOX_MGR) + BM_WAIT;
+    __atomic_store_n((uint64_t *)(uintptr_t)(list + LST_FOCUS_PAGE), page, __ATOMIC_RELEASE);
+    move_focus(&(Focus){control, node, scr}, node);
+    if (rd32(wait) == rd32(scr + SCR_INDEX)) __atomic_store_n((int32_t *)(uintptr_t)wait, -1, __ATOMIC_RELEASE);
+}
+// 每次读手柄一次：scr 是有焦点（或正在滚动、暂时没有焦点）的背包屏幕，0 没有。滚轮每格移动一行目标行，连续滚动在目标行上累加；
+// 滚动期间和停下后焦点都跟着指针下的物品（停下时记入 placed，没有时为 0）。1：滚动或放焦点还没结束，这次不处理悬停和点击
+static int scroll_step(const Focus *f, uint64_t scr, uint64_t now, uint64_t *placed) {
+    static int scrolling;
+    static uint64_t control, place_until;
+    static float last_pos, last_left;
+    int32_t notches = __atomic_exchange_n(&g_scroll, 0, __ATOMIC_RELAXED);
+    PouchList l;
+    int ok = scr && pouch_list(scr, &l);
+    int moving = ok && fabsf(l.pos - l.goal) >= 0.01f;
+    // 没有焦点，列表也没在滚动：界面正在切换
+    if (ok && !f->screen && !moving && !scrolling) ok = 0;
+    __atomic_store_n(&g_list, ok, __ATOMIC_RELAXED);
+    if (!ok) { scrolling = 0; return 0; }
+    if (f->screen) control = f->control;
+    int64_t to = (int64_t)l.row - notches;
+    int32_t row = to < l.first ? l.first : to > l.last ? l.last : (int32_t)to;
+    int turned = notches && row != l.row;
+    if (!turned && !scrolling) return 0;
+    int start = turned && !scrolling;
+    // 快停下时列表有最低速度，不用来估计
+    if (scrolling && l.pos != last_pos && fabsf(last_left) > rdf(l.at + LST_ROW_H) * 0.5f)
+        list_pace = fminf(fabsf((l.pos - last_pos) / last_left), 1);
+    if (turned) {
+        __atomic_store_n((int32_t *)(uintptr_t)(l.at + LST_ROW), row, __ATOMIC_RELEASE);
+        row_pos(l.at, row, &l.goal);
+        scrolling = 1, place_until = 0;
+        static int lines;
+        if ((settings() & MS_LOG) && lines < 200)
+            lines++, rt_log("menu_cursor: the wheel scrolls the inventory: row %d -> %d (%d to %d), at %g", l.row, row,
+                            l.first, l.last, l.pos);
+    }
+    last_pos = l.pos, last_left = l.goal - l.pos;
+    uint64_t at = pointer_node(scr), page = at ? page_of(l.at, at) : 0;
+    if (page && (rd8(page + PAGE_SHOWN) || !page_stays(&l, page) || !ok_at(control, CTL_RESERVED + 8))) page = 0;
+    if (turned || moving) {
+        if (page) {
+            if (at != f->node) list_focus(control, scr, l.at, page, at);
+            return 1;
+        }
+        // 指针没有指着能选的物品：开始滚动时就让焦点框脱离；途中焦点先随原来的行移动，这一行不再完整显示或就要滚出去时才脱离
+        uint64_t on = f->node ? page_of(l.at, f->node) : 0;
+        if (on && (!page_stays(&l, on) || (f->node != at && (start || rd8(on + PAGE_SHOWN)))))
+            __atomic_fetch_or((uint8_t *)(uintptr_t)(l.at + LST_STATE), (uint8_t)LST_DETACH, __ATOMIC_SEQ_CST);
+        return 1;
+    }
+    if (!place_until) place_until = now + 200;
+    *placed = page ? at : 0;
+    if (!page || at == f->node || now >= place_until) { scrolling = 0; return 0; }
+    list_focus(control, scr, l.at, page, at);
+    return 1;
+}
+// 游戏偶尔从两个线程同时读手柄：滚动只由先到的一次处理，另一次沿用上次的结果
+static int list_scroll(const Focus *f, uint64_t scr, uint64_t now, uint64_t *placed) {
+    static int busy, on;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return __atomic_load_n(&on, __ATOMIC_RELAXED);
+    int r = scroll_step(f, scr, now, placed);
+    __atomic_store_n(&on, r, __ATOMIC_RELAXED);
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    return r;
+}
+
 static void log_screen(const Focus *f, const char *nm, int n, float lw, float lh, const Xf *t, int stale) {
     static uint64_t last;
     static int lines;
@@ -440,6 +649,7 @@ void menu_cursor_poll(uint64_t *buttons) {
     int cursor = enabled(), talk = dialogue_enabled();
     if (!cursor && !talk) {
         set_pointer(0);
+        list_off();
         __atomic_store_n(&g_map, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_dialogue, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_menu, 0, __ATOMIC_RELAXED);
@@ -488,6 +698,7 @@ void menu_cursor_poll(uint64_t *buttons) {
     __atomic_store_n(&g_dialogue, dialogue, __ATOMIC_RELAXED);
     if (!cursor) {
         set_pointer(0);
+        list_off();
         __atomic_store_n(&g_map, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_menu, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_strip, 0, __ATOMIC_RELAXED);
@@ -512,6 +723,19 @@ void menu_cursor_poll(uint64_t *buttons) {
     held_l = l, held_r = r;
     if (now < hold_until) {   // a click's button, held for 60 ms so the game sees one press whatever its read rate
         *buttons |= hold_bit;
+        return;
+    }
+    // 背包列表滚动时没有焦点（focus_now 读不到屏幕），用之前记下的背包屏幕
+    uint64_t pouch = 0;
+    if (menu && !strcmp(nm, POUCH_SCREEN)) {
+        pouch = f.screen;
+        __atomic_store_n(&pouch_scr, pouch, __ATOMIC_RELAXED);
+    } else if (gap && !f.screen && screen_cached_open(POUCH_SCREEN, &pouch_scr)) {
+        pouch = __atomic_load_n(&pouch_scr, __ATOMIC_RELAXED);
+    }
+    if (list_scroll(&f, pouch, now, &ptr_node)) {
+        // 停下后按新的焦点重新判断：游戏选的物品不在指针下时，指针要移出 DEAD_ZONE 才接管
+        pending_a = anchored = 0, last_focus = 0;
         return;
     }
     if (gap) return;   // a click's focus request waits for the next screen
@@ -544,9 +768,8 @@ void menu_cursor_poll(uint64_t *buttons) {
     if (anchored && !click_l && fabsf(px - anchor_px) * lw < DEAD_ZONE && fabsf(py - anchor_py) * lh < DEAD_ZONE)
         return;
     anchored = 0;
-    Xf xf = screen_xf(f.screen);
-    Pt p = {(px - 0.5f) * lw, (0.5f - py) * lh, px * 2 - 1, 1 - py * 2, NULL};
-    if (xf.ok && !xf_plain(&xf, lw, lh)) p.t = &xf;
+    Xf xf;
+    Pt p = point_on(f.screen, px, py, lw, lh, &xf);
     static uint64_t node[MAX_NODES], btn[MAX_NODES];
     int n = nodes_of(f.screen, node, btn);
     log_screen(&f, nm, n, lw, lh, p.t, n && stale_hit_panes(n, btn, lw, lh, p.t));
